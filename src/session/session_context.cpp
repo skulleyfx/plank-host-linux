@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include <system_error>
 #include <systemd/sd-login.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -348,6 +349,84 @@ namespace plank::session {
     auto result = describe(session_id.get());
     if (!result || result->uid != uid || !eligible_graphical_session(*result)) return std::nullopt;
     return result;
+  }
+
+  bool recoverable_greeter_session(const descriptor_t &session) {
+    return !session.remote && session.seat == "seat0" && session.type == "x11" &&
+           session.session_class == "greeter" &&
+           (session.state == "online" || session.state == "active");
+  }
+
+  seat_recovery_t plan_seat0_recovery(const seat_snapshot_t &snapshot) {
+    const auto live_session_on = [&](unsigned vt) -> const seat_session_t * {
+      if (vt == 0) return nullptr;
+      for (const auto &entry : snapshot.sessions) {
+        if (entry.vt == vt && entry.session.state != "closing") return &entry;
+      }
+      return nullptr;
+    };
+
+    // The foreground must be empty or closing, and the VT in front must be
+    // known, not a text console, and not owned by any live session.
+    if (snapshot.active && snapshot.active->state != "closing") return {};
+    if (!snapshot.active_vt || *snapshot.active_vt == 0) return {};
+    if (snapshot.active_vt_has_getty) return {};
+    if (live_session_on(*snapshot.active_vt)) return {};
+
+    seat_recovery_t result;
+    for (const auto &entry : snapshot.sessions) {
+      if (snapshot.active && snapshot.active->id == entry.session.id) continue;
+      if (recoverable_greeter_session(entry.session)) {
+        result.action = seat_recovery_t::action_t::activate_greeter;
+        result.session_id = entry.session.id;
+        return result;
+      }
+    }
+    // GDM removes its greeter session shortly after a login, so there may be
+    // none; its login VT makes GDM start one, unless someone's desktop is there.
+    if (*snapshot.active_vt != snapshot.login_vt && !live_session_on(snapshot.login_vt)) {
+      result.action = seat_recovery_t::action_t::switch_vt;
+      result.vt = snapshot.login_vt;
+      return result;
+    }
+    result.stuck_without_action = true;
+    return result;
+  }
+
+  std::optional<seat_snapshot_t> read_seat0_snapshot() {
+    seat_snapshot_t snapshot;
+    char *raw_active = nullptr;
+    if (sd_seat_get_active("seat0", &raw_active, nullptr) >= 0 && raw_active != nullptr) {
+      login_string_t active_id {raw_active, &free};
+      snapshot.active = describe(active_id.get());
+      // An unreadable foreground session is not proof of a vacant seat.
+      if (!snapshot.active) return std::nullopt;
+    }
+
+    std::ifstream active_tty {"/sys/class/tty/tty0/active"};
+    std::string name;
+    if (active_tty >> name && name.size() > 3 && name.starts_with("tty")) {
+      unsigned vt {};
+      const auto digits = std::string_view {name}.substr(3);
+      const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), vt);
+      if (parsed.ec == std::errc {} && parsed.ptr == digits.data() + digits.size()) {
+        snapshot.active_vt = vt;
+      }
+    }
+
+    char **raw_sessions = nullptr;
+    const int count = sd_seat_get_sessions("seat0", &raw_sessions, nullptr, nullptr);
+    if (count < 0 || raw_sessions == nullptr) return std::nullopt;
+    for (int index = 0; index < count && raw_sessions[index] != nullptr; ++index) {
+      login_string_t id {raw_sessions[index], &free};
+      auto described = describe(id.get());
+      if (!described) continue;
+      unsigned vt {};
+      if (sd_session_get_vt(id.get(), &vt) < 0) vt = 0;
+      snapshot.sessions.push_back({std::move(*described), vt});
+    }
+    free(raw_sessions);
+    return snapshot;
   }
 
   std::optional<environment_t> discover_environment(const descriptor_t &session) {

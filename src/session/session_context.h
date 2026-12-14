@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <sys/types.h>
 
@@ -112,6 +113,51 @@ namespace plank::session {
 
   /** Query and validate the currently active session on seat0. */
   std::optional<descriptor_t> active_seat0_graphical_session();
+
+  /** Return true for a local seat0 X11 GDM greeter that may be brought to the foreground. */
+  bool recoverable_greeter_session(const descriptor_t &session);
+
+  /** One logind session on seat0 together with its virtual terminal (0 when it has none). */
+  struct seat_session_t {
+    descriptor_t session;
+    unsigned vt {};
+  };
+
+  /** Everything the seat0 recovery decision needs; no logind access happens past this point. */
+  struct seat_snapshot_t {
+    std::optional<descriptor_t> active;  ///< The seat's ActiveSession, empty when there is none.
+    std::optional<unsigned> active_vt;  ///< The VT currently shown, empty when unknown.
+    bool active_vt_has_getty {};  ///< A getty runs on that VT (a text console is in front).
+    std::vector<seat_session_t> sessions;  ///< Every session on seat0.
+    unsigned login_vt {1};  ///< The display manager's login VT.
+  };
+
+  struct seat_recovery_t {
+    enum class action_t {
+      none,
+      activate_greeter,
+      switch_vt,
+    } action {action_t::none};
+    std::string session_id;  ///< Greeter to activate.
+    unsigned vt {};  ///< VT to switch to.
+    /** Set with action none when the seat is stuck but nothing may be done; log it once. */
+    bool stuck_without_action {};
+  };
+
+  /**
+   * Decide how to bring a stuck seat0 back to a login screen. Pure function.
+   * The seat is stuck only when its active session is empty or closing, the
+   * VT in front is not a getty, and no live session owns that VT. Then a local
+   * x11 greeter is activated, else the login VT is selected unless a live
+   * session owns it. Never displaces a desktop or a text console.
+   */
+  seat_recovery_t plan_seat0_recovery(const seat_snapshot_t &snapshot);
+
+  /**
+   * Read seat0 from logind and /sys. The getty flag is left false for the
+   * caller to fill in. Empty when any part is unreadable (never guess).
+   */
+  std::optional<seat_snapshot_t> read_seat0_snapshot();
 
   /**
    * Find DISPLAY and Xauthority in a process belonging to the selected

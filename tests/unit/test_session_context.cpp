@@ -223,3 +223,140 @@ TEST(SessionContext, ReadsSecondaryVisibilityFromOwnedOverlay) {
                  "# foreign configuration\nOption \"MetaModes\" \"DFP-2: NULL\"\n")
                  .has_value());
 }
+
+TEST(SessionContext, RecoversOnlyLocalSeat0X11Greeters) {
+  auto descriptor = valid_session();
+  descriptor.session_class = "greeter";
+  descriptor.active = false;
+  descriptor.state = "online";
+  EXPECT_TRUE(session::recoverable_greeter_session(descriptor));
+
+  descriptor.state = "closing";
+  EXPECT_FALSE(session::recoverable_greeter_session(descriptor));
+
+  descriptor = valid_session();
+  descriptor.state = "online";
+  EXPECT_FALSE(session::recoverable_greeter_session(descriptor));
+
+  descriptor.session_class = "greeter";
+  descriptor.remote = true;
+  EXPECT_FALSE(session::recoverable_greeter_session(descriptor));
+
+  descriptor.remote = false;
+  descriptor.seat = "seat1";
+  EXPECT_FALSE(session::recoverable_greeter_session(descriptor));
+
+  descriptor.seat = "seat0";
+  descriptor.type = "wayland";
+  EXPECT_FALSE(session::recoverable_greeter_session(descriptor));
+}
+
+namespace {
+  session::seat_session_t seat_session(std::string id, std::string session_class, std::string state,
+                                       unsigned vt, std::string type = "x11") {
+    auto descriptor = valid_session();
+    descriptor.id = std::move(id);
+    descriptor.session_class = std::move(session_class);
+    descriptor.state = std::move(state);
+    descriptor.type = std::move(type);
+    descriptor.active = descriptor.state == "active";
+    return {descriptor, vt};
+  }
+
+  /// Seat stuck on dead VT 3: no active session, no getty, nothing alive on VT 3.
+  session::seat_snapshot_t stuck_seat() {
+    session::seat_snapshot_t snapshot;
+    snapshot.active_vt = 3;
+    snapshot.sessions.push_back(seat_session("c9", "user", "closing", 3));
+    return snapshot;
+  }
+}  // namespace
+
+TEST(SessionContext, StuckSeatWithGreeterActivatesTheGreeter) {
+  auto snapshot = stuck_seat();
+  snapshot.sessions.push_back(seat_session("c1", "user", "active", 2));  // someone else's desktop is not a greeter
+  snapshot.sessions.back().session.active = false;
+  snapshot.sessions.back().session.state = "online";
+  snapshot.sessions.push_back(seat_session("c2", "greeter", "online", 1));
+
+  const auto plan = session::plan_seat0_recovery(snapshot);
+  EXPECT_EQ(plan.action, session::seat_recovery_t::action_t::activate_greeter);
+  EXPECT_EQ(plan.session_id, "c2");
+}
+
+TEST(SessionContext, StuckSeatWithClosingActiveSessionIsStuckToo) {
+  auto snapshot = stuck_seat();
+  snapshot.active = seat_session("c9", "user", "closing", 3).session;
+  snapshot.sessions.push_back(seat_session("c2", "greeter", "online", 1));
+  EXPECT_EQ(session::plan_seat0_recovery(snapshot).action,
+            session::seat_recovery_t::action_t::activate_greeter);
+}
+
+TEST(SessionContext, StuckSeatWithoutGreeterSwitchesToLoginVt) {
+  const auto plan = session::plan_seat0_recovery(stuck_seat());
+  EXPECT_EQ(plan.action, session::seat_recovery_t::action_t::switch_vt);
+  EXPECT_EQ(plan.vt, 1u);
+}
+
+TEST(SessionContext, StuckSeatDoesNotSelectGreeterThatIsGoneOrRemote) {
+  auto snapshot = stuck_seat();
+  snapshot.sessions.push_back(seat_session("c2", "greeter", "closing", 1));
+  snapshot.sessions.push_back(seat_session("c3", "greeter", "online", 0, "wayland"));
+  const auto plan = session::plan_seat0_recovery(snapshot);
+  EXPECT_EQ(plan.action, session::seat_recovery_t::action_t::switch_vt);
+}
+
+TEST(SessionContext, LoginVtOwnedByLiveSessionIsLeftAlone) {
+  auto snapshot = stuck_seat();
+  snapshot.sessions.push_back(seat_session("c4", "user", "online", 1));
+  const auto plan = session::plan_seat0_recovery(snapshot);
+  EXPECT_EQ(plan.action, session::seat_recovery_t::action_t::none);
+  EXPECT_TRUE(plan.stuck_without_action);
+}
+
+TEST(SessionContext, ClosingSessionOnLoginVtDoesNotBlockTheSwitch) {
+  auto snapshot = stuck_seat();
+  snapshot.sessions.push_back(seat_session("c4", "user", "closing", 1));
+  EXPECT_EQ(session::plan_seat0_recovery(snapshot).action,
+            session::seat_recovery_t::action_t::switch_vt);
+}
+
+TEST(SessionContext, AlreadyOnLoginVtWithoutGreeterHasNothingToSwitchTo) {
+  session::seat_snapshot_t snapshot;
+  snapshot.active_vt = 1;
+  const auto plan = session::plan_seat0_recovery(snapshot);
+  EXPECT_EQ(plan.action, session::seat_recovery_t::action_t::none);
+  EXPECT_TRUE(plan.stuck_without_action);
+}
+
+TEST(SessionContext, TextConsoleGettyIsNeverLeft) {
+  auto snapshot = stuck_seat();
+  snapshot.active_vt_has_getty = true;
+  snapshot.sessions.push_back(seat_session("c2", "greeter", "online", 1));
+  const auto plan = session::plan_seat0_recovery(snapshot);
+  EXPECT_EQ(plan.action, session::seat_recovery_t::action_t::none);
+  EXPECT_FALSE(plan.stuck_without_action);
+}
+
+TEST(SessionContext, LiveSessionOnTheFrontVtMeansNotStuck) {
+  auto snapshot = stuck_seat();
+  snapshot.sessions.push_back(seat_session("c5", "user", "online", 3, "tty"));
+  EXPECT_EQ(session::plan_seat0_recovery(snapshot).action,
+            session::seat_recovery_t::action_t::none);
+}
+
+TEST(SessionContext, LiveActiveSessionMeansNoAction) {
+  auto snapshot = stuck_seat();
+  snapshot.active = seat_session("c6", "user", "active", 3).session;
+  snapshot.sessions.push_back(seat_session("c2", "greeter", "online", 1));
+  const auto plan = session::plan_seat0_recovery(snapshot);
+  EXPECT_EQ(plan.action, session::seat_recovery_t::action_t::none);
+  EXPECT_FALSE(plan.stuck_without_action);
+}
+
+TEST(SessionContext, UnknownFrontVtMeansNoAction) {
+  auto snapshot = stuck_seat();
+  snapshot.active_vt.reset();
+  EXPECT_EQ(session::plan_seat0_recovery(snapshot).action,
+            session::seat_recovery_t::action_t::none);
+}

@@ -29,6 +29,8 @@
 #include <pwd.h>
 #include <systemd/sd-login.h>
 #include <linux/capability.h>
+#include <linux/vt.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <grp.h>
 #include <sys/signalfd.h>
@@ -45,6 +47,10 @@ namespace {
     "/run/plank/host/pulse-cookie";
   constexpr std::string_view systemctl_path = "/usr/bin/systemctl";
   constexpr std::string_view systemd_run_path = "/usr/bin/systemd-run";
+  constexpr std::string_view loginctl_path = "/usr/bin/loginctl";
+  /// GDM normally switches back to its login screen itself; only step in after this.
+  constexpr std::chrono::seconds vacant_seat_grace {5};
+  constexpr std::chrono::seconds greeter_activation_retry {15};
   constexpr std::string_view display_prepare_path =
     "/usr/libexec/plank/plank-display-prepare";
   constexpr std::string_view xrandr_path = "/usr/bin/xrandr";
@@ -414,6 +420,58 @@ namespace {
     kill(child, SIGKILL);
     waitpid(child, nullptr, 0);
     return false;
+  }
+
+  /// Switch the console to VT `vt` (the VT_ACTIVATE ioctl, like chvt).
+  bool switch_to_vt(unsigned vt) {
+    const int console = open("/dev/tty0", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (console < 0) return false;
+    const bool switched = ioctl(console, VT_ACTIVATE, vt) == 0;
+    close(console);
+    return switched;
+  }
+
+  /**
+   * After a user session on another VT logs out, the display manager can leave
+   * seat0 on the dead VT with no foreground session; nothing would ever become
+   * active. Bring the login screen back: activate the greeter, or switch to
+   * the login VT so the display manager starts one. A text console, a desktop
+   * or any live session on the VT in front is never displaced.
+   */
+  void recover_vacant_seat0(bool &reported_stuck) {
+    auto snapshot = plank::session::read_seat0_snapshot();
+    if (!snapshot) return;
+    if (snapshot->active_vt) {
+      snapshot->active_vt_has_getty = run_bounded_command(
+        systemctl_path, {"is-active", "--quiet", "getty@tty" + std::to_string(*snapshot->active_vt)},
+        std::chrono::seconds {5}
+      );
+    }
+    const auto plan = plank::session::plan_seat0_recovery(*snapshot);
+    using action_t = plank::session::seat_recovery_t::action_t;
+    switch (plan.action) {
+      case action_t::activate_greeter:
+        std::clog << "seat0 has no foreground session; activating login screen session "
+                  << plan.session_id << '\n';
+        if (!run_bounded_command(
+              loginctl_path, {"--no-ask-password", "activate", plan.session_id},
+              std::chrono::seconds {5}
+            )) {
+          std::cerr << "Unable to activate login screen session " << plan.session_id << '\n';
+        }
+        break;
+      case action_t::switch_vt:
+        std::clog << "seat0 has no foreground session and no login screen; switching to VT "
+                  << plan.vt << '\n';
+        if (!switch_to_vt(plan.vt)) std::cerr << "Unable to switch to VT " << plan.vt << '\n';
+        break;
+      case action_t::none:
+        if (plan.stuck_without_action && !reported_stuck) {
+          reported_stuck = true;
+          std::clog << "seat0 has no foreground session and nothing may be switched to\n";
+        }
+        break;
+    }
   }
 
   std::optional<std::string> run_bounded_command_capture(
@@ -1027,6 +1085,9 @@ int main(int argc, char **argv) {
   auto display_request_deadline = std::chrono::steady_clock::time_point::max();
   std::string pending_session;
   auto next_launch = std::chrono::steady_clock::now();
+  bool reported_missing_session = false;
+  bool reported_stuck_seat = false;
+  auto next_greeter_activation = std::chrono::steady_clock::time_point {};
   bool stopping = false;
   while (!stopping) {
     if (physical_display_lease && !physical_display_lease->active &&
@@ -1108,8 +1169,26 @@ int main(int argc, char **argv) {
     }
 
     const auto selected = plank::session::active_seat0_graphical_session();
+    if (selected) {
+      reported_missing_session = false;
+      reported_stuck_seat = false;
+    }
     if (!selected) {
       pending_session.clear();
+      // The worker can only serve the foreground local X11 session. After a
+      // user session started on another VT logs out, GDM can leave seat0 on
+      // the dead VT with its greeter in the background; nothing would then
+      // ever become active, and the Host would stay unreachable.
+      const auto now = std::chrono::steady_clock::now();
+      if (!reported_missing_session) {
+        reported_missing_session = true;
+        next_greeter_activation = now + vacant_seat_grace;
+        std::clog << "No active local X11 session on seat0; waiting for the login screen or a desktop\n";
+      }
+      if (now >= next_greeter_activation) {
+        next_greeter_activation = now + greeter_activation_retry;
+        recover_vacant_seat0(reported_stuck_seat);
+      }
     } else if ((worker.pid <= 0 || worker.session_id != selected->id) &&
                std::chrono::steady_clock::now() >= next_launch) {
       const auto environment = plank::session::discover_environment(*selected);
