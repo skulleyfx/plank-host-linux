@@ -440,30 +440,43 @@ namespace {
    */
   void recover_vacant_seat0(
     plank::session::recovery_gate_t &gate, bool &reported_stuck, bool &reported_failure,
-    bool &acted
+    bool &announced, bool &acted
   ) {
     acted = false;
     auto snapshot = plank::session::read_seat0_snapshot();
-    if (!snapshot) return;
-    if (snapshot->active_vt) {
+    if (!snapshot) {
+      gate = {};  // An unreadable seat is not a stuck seat.
+      return;
+    }
+    using action_t = plank::session::seat_recovery_t::action_t;
+    // Plan without the getty check first; only a seat that looks stuck is worth a systemctl call.
+    auto plan = plank::session::plan_seat0_recovery(*snapshot);
+    const bool active_alive = snapshot->active && snapshot->active->state != "closing";
+    if (!active_alive && snapshot->active_vt &&
+        (plan.action != action_t::none || plan.stuck_without_action)) {
       snapshot->active_vt_has_getty = run_bounded_command(
         systemctl_path, {"is-active", "--quiet", "getty@tty" + std::to_string(*snapshot->active_vt)},
         std::chrono::seconds {5}
       );
+      plan = plank::session::plan_seat0_recovery(*snapshot);
     }
-    const auto plan = plank::session::plan_seat0_recovery(*snapshot);
-    using action_t = plank::session::seat_recovery_t::action_t;
+    const bool stuck = plan.action != action_t::none || plan.stuck_without_action;
     const bool confirmed = gate.observe(plan, std::chrono::steady_clock::now(), vacant_seat_grace);
-    if (!gate.stuck_since) {
+    if (!stuck) {
       reported_stuck = false;
       reported_failure = false;
+      announced = false;
     }
     if (!confirmed) return;
     acted = true;
+    gate = {};  // The next attempt needs a fresh pair of observations.
     switch (plan.action) {
       case action_t::activate_greeter:
-        std::clog << "seat0 has no foreground session; activating login screen session "
-                  << plan.session_id << '\n';
+        if (!announced) {
+          announced = true;
+          std::clog << "seat0 has no foreground session; activating login screen session "
+                    << plan.session_id << '\n';
+        }
         if (!run_bounded_command(
               loginctl_path, {"--no-ask-password", "activate", plan.session_id},
               std::chrono::seconds {5}
@@ -475,8 +488,11 @@ namespace {
         }
         break;
       case action_t::switch_vt:
-        std::clog << "seat0 has no foreground session and no login screen; switching to VT "
-                  << plan.vt << '\n';
+        if (!announced) {
+          announced = true;
+          std::clog << "seat0 has no foreground session and no login screen; switching to VT "
+                    << plan.vt << '\n';
+        }
         if (!switch_to_vt(plan.vt) && !reported_failure) {
           reported_failure = true;
           std::cerr << "Unable to switch to VT " << plan.vt << '\n';
@@ -1105,6 +1121,7 @@ int main(int argc, char **argv) {
   bool reported_missing_session = false;
   bool reported_stuck_seat = false;
   bool reported_recovery_failure = false;
+  bool announced_recovery = false;
   plank::session::recovery_gate_t seat_gate;
   auto next_greeter_activation = std::chrono::steady_clock::time_point {};
   bool stopping = false;
@@ -1192,6 +1209,7 @@ int main(int argc, char **argv) {
       reported_missing_session = false;
       reported_stuck_seat = false;
       reported_recovery_failure = false;
+      announced_recovery = false;
       seat_gate = {};
     }
     if (!selected) {
@@ -1210,7 +1228,8 @@ int main(int argc, char **argv) {
         // Observe every second so a stuck seat is confirmed by a second
         // snapshot after the grace period; back off after acting.
         bool acted {};
-        recover_vacant_seat0(seat_gate, reported_stuck_seat, reported_recovery_failure, acted);
+        recover_vacant_seat0(seat_gate, reported_stuck_seat, reported_recovery_failure,
+                             announced_recovery, acted);
         next_greeter_activation = now + (acted ? greeter_activation_retry : std::chrono::seconds {1});
       }
     } else if ((worker.pid <= 0 || worker.session_id != selected->id) &&

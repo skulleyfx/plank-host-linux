@@ -359,6 +359,19 @@ TEST(SessionContext, RecoveryGateResetsWhenTheSeatIsNotStuck) {
   EXPECT_TRUE(gate.observe(stuck, start + std::chrono::seconds {11}, grace));
 }
 
+TEST(SessionContext, RecoveryGateResetAfterActingNeedsFreshObservations) {
+  using clock = std::chrono::steady_clock;
+  const auto grace = std::chrono::seconds {5};
+  const auto start = clock::time_point {} + std::chrono::hours {1};
+  const auto stuck = session::plan_seat0_recovery(stuck_seat());
+  session::recovery_gate_t gate;
+  EXPECT_FALSE(gate.observe(stuck, start, grace));
+  EXPECT_TRUE(gate.observe(stuck, start + grace, grace));
+  gate = {};  // what the supervisor does after acting
+  EXPECT_FALSE(gate.observe(stuck, start + std::chrono::seconds {20}, grace));
+  EXPECT_TRUE(gate.observe(stuck, start + std::chrono::seconds {25}, grace));
+}
+
 TEST(SessionContext, RecoveryGateCountsStuckWithoutActionToo) {
   using clock = std::chrono::steady_clock;
   session::seat_recovery_t plan;
