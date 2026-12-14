@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
@@ -19,10 +20,10 @@
 #include <mutex>
 #include <regex>
 #include <stop_token>
+#include <system_error>
 #include <thread>
 #include <vector>
 
-#include <system_error>
 #include <systemd/sd-login.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -393,14 +394,32 @@ namespace plank::session {
     return result;
   }
 
+  bool recovery_gate_t::observe(const seat_recovery_t &plan,
+                                std::chrono::steady_clock::time_point now,
+                                std::chrono::steady_clock::duration grace) {
+    const bool stuck = plan.action != seat_recovery_t::action_t::none || plan.stuck_without_action;
+    if (!stuck) {
+      stuck_since.reset();
+      return false;
+    }
+    if (!stuck_since) {
+      stuck_since = now;
+      return false;
+    }
+    return now - *stuck_since >= grace;
+  }
+
   std::optional<seat_snapshot_t> read_seat0_snapshot() {
     seat_snapshot_t snapshot;
     char *raw_active = nullptr;
-    if (sd_seat_get_active("seat0", &raw_active, nullptr) >= 0 && raw_active != nullptr) {
+    const int active_result = sd_seat_get_active("seat0", &raw_active, nullptr);
+    if (active_result >= 0 && raw_active != nullptr) {
       login_string_t active_id {raw_active, &free};
       snapshot.active = describe(active_id.get());
       // An unreadable foreground session is not proof of a vacant seat.
       if (!snapshot.active) return std::nullopt;
+    } else if (active_result < 0 && active_result != -ENODATA && active_result != -ENXIO) {
+      return std::nullopt;  // Any other error says nothing about the seat.
     }
 
     std::ifstream active_tty {"/sys/class/tty/tty0/active"};
@@ -419,10 +438,15 @@ namespace plank::session {
     if (count < 0 || raw_sessions == nullptr) return std::nullopt;
     for (int index = 0; index < count && raw_sessions[index] != nullptr; ++index) {
       login_string_t id {raw_sessions[index], &free};
-      auto described = describe(id.get());
-      if (!described) continue;
       unsigned vt {};
       if (sd_session_get_vt(id.get(), &vt) < 0) vt = 0;
+      auto described = describe(id.get());
+      if (!described) {
+        // Keep it: unreadable must count as live on its VT, and is never a greeter.
+        described = descriptor_t {};
+        described->id = id.get();
+        described->state = "unknown";
+      }
       snapshot.sessions.push_back({std::move(*described), vt});
     }
     free(raw_sessions);

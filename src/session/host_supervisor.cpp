@@ -438,7 +438,11 @@ namespace {
    * the login VT so the display manager starts one. A text console, a desktop
    * or any live session on the VT in front is never displaced.
    */
-  void recover_vacant_seat0(bool &reported_stuck) {
+  void recover_vacant_seat0(
+    plank::session::recovery_gate_t &gate, bool &reported_stuck, bool &reported_failure,
+    bool &acted
+  ) {
+    acted = false;
     auto snapshot = plank::session::read_seat0_snapshot();
     if (!snapshot) return;
     if (snapshot->active_vt) {
@@ -449,6 +453,13 @@ namespace {
     }
     const auto plan = plank::session::plan_seat0_recovery(*snapshot);
     using action_t = plank::session::seat_recovery_t::action_t;
+    const bool confirmed = gate.observe(plan, std::chrono::steady_clock::now(), vacant_seat_grace);
+    if (!gate.stuck_since) {
+      reported_stuck = false;
+      reported_failure = false;
+    }
+    if (!confirmed) return;
+    acted = true;
     switch (plan.action) {
       case action_t::activate_greeter:
         std::clog << "seat0 has no foreground session; activating login screen session "
@@ -457,13 +468,19 @@ namespace {
               loginctl_path, {"--no-ask-password", "activate", plan.session_id},
               std::chrono::seconds {5}
             )) {
-          std::cerr << "Unable to activate login screen session " << plan.session_id << '\n';
+          if (!reported_failure) {
+            reported_failure = true;
+            std::cerr << "Unable to activate login screen session " << plan.session_id << '\n';
+          }
         }
         break;
       case action_t::switch_vt:
         std::clog << "seat0 has no foreground session and no login screen; switching to VT "
                   << plan.vt << '\n';
-        if (!switch_to_vt(plan.vt)) std::cerr << "Unable to switch to VT " << plan.vt << '\n';
+        if (!switch_to_vt(plan.vt) && !reported_failure) {
+          reported_failure = true;
+          std::cerr << "Unable to switch to VT " << plan.vt << '\n';
+        }
         break;
       case action_t::none:
         if (plan.stuck_without_action && !reported_stuck) {
@@ -1087,6 +1104,8 @@ int main(int argc, char **argv) {
   auto next_launch = std::chrono::steady_clock::now();
   bool reported_missing_session = false;
   bool reported_stuck_seat = false;
+  bool reported_recovery_failure = false;
+  plank::session::recovery_gate_t seat_gate;
   auto next_greeter_activation = std::chrono::steady_clock::time_point {};
   bool stopping = false;
   while (!stopping) {
@@ -1172,6 +1191,8 @@ int main(int argc, char **argv) {
     if (selected) {
       reported_missing_session = false;
       reported_stuck_seat = false;
+      reported_recovery_failure = false;
+      seat_gate = {};
     }
     if (!selected) {
       pending_session.clear();
@@ -1182,12 +1203,15 @@ int main(int argc, char **argv) {
       const auto now = std::chrono::steady_clock::now();
       if (!reported_missing_session) {
         reported_missing_session = true;
-        next_greeter_activation = now + vacant_seat_grace;
+        next_greeter_activation = now + std::chrono::seconds {1};
         std::clog << "No active local X11 session on seat0; waiting for the login screen or a desktop\n";
       }
       if (now >= next_greeter_activation) {
-        next_greeter_activation = now + greeter_activation_retry;
-        recover_vacant_seat0(reported_stuck_seat);
+        // Observe every second so a stuck seat is confirmed by a second
+        // snapshot after the grace period; back off after acting.
+        bool acted {};
+        recover_vacant_seat0(seat_gate, reported_stuck_seat, reported_recovery_failure, acted);
+        next_greeter_activation = now + (acted ? greeter_activation_retry : std::chrono::seconds {1});
       }
     } else if ((worker.pid <= 0 || worker.session_id != selected->id) &&
                std::chrono::steady_clock::now() >= next_launch) {

@@ -4,6 +4,8 @@
  */
 #include <gtest/gtest.h>
 
+#include <chrono>
+
 #include "src/session/session_context.h"
 
 namespace session = plank::session;
@@ -298,12 +300,73 @@ TEST(SessionContext, StuckSeatWithoutGreeterSwitchesToLoginVt) {
   EXPECT_EQ(plan.vt, 1u);
 }
 
-TEST(SessionContext, StuckSeatDoesNotSelectGreeterThatIsGoneOrRemote) {
+TEST(SessionContext, StuckSeatIgnoresClosingRemoteAndNonX11Greeters) {
   auto snapshot = stuck_seat();
   snapshot.sessions.push_back(seat_session("c2", "greeter", "closing", 1));
   snapshot.sessions.push_back(seat_session("c3", "greeter", "online", 0, "wayland"));
+  snapshot.sessions.push_back(seat_session("c8", "greeter", "online", 0));
+  snapshot.sessions.back().session.remote = true;
   const auto plan = session::plan_seat0_recovery(snapshot);
   EXPECT_EQ(plan.action, session::seat_recovery_t::action_t::switch_vt);
+}
+
+TEST(SessionContext, ClosingActiveSessionThatIsTheGreeterIsNotReactivated) {
+  auto snapshot = stuck_seat();
+  snapshot.sessions.clear();
+  snapshot.active = seat_session("c2", "greeter", "closing", 3).session;
+  snapshot.sessions.push_back({*snapshot.active, 3});
+  EXPECT_EQ(session::plan_seat0_recovery(snapshot).action,
+            session::seat_recovery_t::action_t::switch_vt);
+}
+
+TEST(SessionContext, FrontVtZeroMeansNoAction) {
+  auto snapshot = stuck_seat();
+  snapshot.active_vt = 0;
+  EXPECT_EQ(session::plan_seat0_recovery(snapshot).action,
+            session::seat_recovery_t::action_t::none);
+}
+
+TEST(SessionContext, NonActiveLiveSessionOnFrontVtBlocksEvenWithGreeter) {
+  auto snapshot = stuck_seat();
+  snapshot.sessions.push_back(seat_session("c5", "user", "online", 3));
+  snapshot.sessions.push_back(seat_session("c2", "greeter", "online", 1));
+  const auto plan = session::plan_seat0_recovery(snapshot);
+  EXPECT_EQ(plan.action, session::seat_recovery_t::action_t::none);
+  EXPECT_FALSE(plan.stuck_without_action);
+}
+
+TEST(SessionContext, RecoveryGateNeedsASecondObservationAfterTheGrace) {
+  using clock = std::chrono::steady_clock;
+  const auto grace = std::chrono::seconds {5};
+  const auto start = clock::time_point {} + std::chrono::hours {1};
+  const auto stuck = session::plan_seat0_recovery(stuck_seat());
+  session::recovery_gate_t gate;
+  EXPECT_FALSE(gate.observe(stuck, start, grace));
+  EXPECT_FALSE(gate.observe(stuck, start + std::chrono::seconds {4}, grace));
+  EXPECT_TRUE(gate.observe(stuck, start + std::chrono::seconds {5}, grace));
+}
+
+TEST(SessionContext, RecoveryGateResetsWhenTheSeatIsNotStuck) {
+  using clock = std::chrono::steady_clock;
+  const auto grace = std::chrono::seconds {5};
+  const auto start = clock::time_point {} + std::chrono::hours {1};
+  const auto stuck = session::plan_seat0_recovery(stuck_seat());
+  session::recovery_gate_t gate;
+  EXPECT_FALSE(gate.observe(stuck, start, grace));
+  EXPECT_FALSE(gate.observe(session::seat_recovery_t {}, start + std::chrono::seconds {3}, grace));
+  EXPECT_FALSE(gate.observe(stuck, start + std::chrono::seconds {6}, grace));
+  EXPECT_FALSE(gate.observe(stuck, start + std::chrono::seconds {10}, grace));
+  EXPECT_TRUE(gate.observe(stuck, start + std::chrono::seconds {11}, grace));
+}
+
+TEST(SessionContext, RecoveryGateCountsStuckWithoutActionToo) {
+  using clock = std::chrono::steady_clock;
+  session::seat_recovery_t plan;
+  plan.stuck_without_action = true;
+  session::recovery_gate_t gate;
+  const auto start = clock::time_point {};
+  EXPECT_FALSE(gate.observe(plan, start, std::chrono::seconds {5}));
+  EXPECT_TRUE(gate.observe(plan, start + std::chrono::seconds {5}, std::chrono::seconds {5}));
 }
 
 TEST(SessionContext, LoginVtOwnedByLiveSessionIsLeftAlone) {

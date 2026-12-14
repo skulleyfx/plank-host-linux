@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -129,7 +130,7 @@ namespace plank::session {
     std::optional<unsigned> active_vt;  ///< The VT currently shown, empty when unknown.
     bool active_vt_has_getty {};  ///< A getty runs on that VT (a text console is in front).
     std::vector<seat_session_t> sessions;  ///< Every session on seat0.
-    unsigned login_vt {1};  ///< The display manager's login VT.
+    unsigned login_vt {1};  ///< The GDM login VT (default 1).
   };
 
   struct seat_recovery_t {
@@ -150,8 +151,21 @@ namespace plank::session {
    * VT in front is not a getty, and no live session owns that VT. Then a local
    * x11 greeter is activated, else the login VT is selected unless a live
    * session owns it. Never displaces a desktop or a text console.
+   * Known limit: a VT held by something that has no logind session (for
+   * example a bare X server) is not detected and may be switched away from.
    */
   seat_recovery_t plan_seat0_recovery(const seat_snapshot_t &snapshot);
+
+  /**
+   * Requires the stuck state to hold for a grace period across two or more
+   * observations before acting, so a single snapshot never triggers a switch.
+   */
+  struct recovery_gate_t {
+    std::optional<std::chrono::steady_clock::time_point> stuck_since;
+    /** Record one plan; true when the seat has been stuck for at least `grace`. */
+    bool observe(const seat_recovery_t &plan, std::chrono::steady_clock::time_point now,
+                 std::chrono::steady_clock::duration grace);
+  };
 
   /**
    * Read seat0 from logind and /sys. The getty flag is left false for the
